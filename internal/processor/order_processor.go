@@ -481,6 +481,18 @@ func (p *OrderProcessor) flushOrder(key string, trigger, status string) {
 		Msg("order signal sent")
 }
 
+// nonTradeDirections 是 Hyperliquid 成交里已知的非交易方向：不代表地址的开平仓，不产生跟单信号。
+// 「Net Child Vaults」是金库与子金库之间的划转，线上约每秒上百条，按 WARN 打会淹没日志。
+var nonTradeDirections = map[string]struct{}{
+	"Net Child Vaults": {},
+}
+
+// isNonTradeDirection 判断成交方向是否为已知的非交易方向
+func isNonTradeDirection(dir string) bool {
+	_, ok := nonTradeDirections[dir]
+	return ok
+}
+
 // buildSignal 构建信号
 func (p *OrderProcessor) buildSignal(agg *models.OrderAggregation) *nats.HlAddressSignal {
 	if len(agg.Fills) == 0 {
@@ -505,6 +517,11 @@ func (p *OrderProcessor) buildSignal(agg *models.OrderAggregation) *nats.HlAddre
 	case "Sell":
 		direction, side, assetType = "close", "LONG", "spot"
 	default:
+		if isNonTradeDirection(agg.Direction) {
+			// 已知的非交易方向（如金库内部划转），本来就不产生信号；高频出现，只记 debug
+			logger.Debug().Str("dir", agg.Direction).Msg("non-trade order direction, skip signal")
+			return nil
+		}
 		logger.Warn().Str("dir", agg.Direction).Msg("unknown order direction, skip signal")
 		return nil
 	}

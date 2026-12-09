@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"github.com/utrading/utrading-hl-monitor/internal/models"
 	"testing"
 	"time"
 
@@ -493,4 +494,26 @@ func TestOrderProcessor_ConcurrentFills(t *testing.T) {
 
 	// 应该只有一个聚合订单
 	assert.Equal(t, 1, orderProc.ActiveCount())
+}
+
+// TestBuildSignal_NonTradeDirection 已知非交易方向（金库划转）不产生信号、清算类仍按未知方向处理；正常方向照常出信号
+func TestBuildSignal_NonTradeDirection(t *testing.T) {
+	assert.True(t, isNonTradeDirection("Net Child Vaults"))
+	assert.False(t, isNonTradeDirection("Partial Borrow Liquidation"), "清算类方向仍按未知方向告警")
+	assert.False(t, isNonTradeDirection("Open Long"))
+	assert.False(t, isNonTradeDirection(""))
+
+	positionBalanceCache := cache.NewPositionBalanceCache()
+	positionBalanceCache.Set("0x789", 10000.0, 50000.0, nil, nil)
+	p := NewOrderProcessor(newMockPublisher(), nil, cache.NewDedupCache(30*time.Minute), cache.NewSymbolCache(), positionBalanceCache, cache.NewPairCategoryCache())
+	defer p.Stop()
+
+	agg := func(dir string) *models.OrderAggregation {
+		return &models.OrderAggregation{Oid: 2001, Address: "0x789", Direction: dir, Symbol: "BTC",
+			Fills:     []hyperliquid.WsOrderFill{{Oid: 2001, Tid: 1, Sz: "1.0", Px: "100.0", Dir: dir, Coin: "BTC", Time: time.Now().UnixMilli()}},
+			TotalSize: 1, WeightedAvgPx: 100}
+	}
+	assert.Nil(t, p.buildSignal(agg("Net Child Vaults")), "金库划转不应产生跟单信号")
+	assert.Nil(t, p.buildSignal(agg("Partial Borrow Liquidation")))
+	assert.NotNil(t, p.buildSignal(agg("Open Long")), "正常方向照常出信号（证明上面的 nil 不是别的原因）")
 }
