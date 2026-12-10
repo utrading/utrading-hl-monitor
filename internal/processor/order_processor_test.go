@@ -58,7 +58,7 @@ func TestOrderProcessor_BasicAggregation(t *testing.T) {
 	positionBalanceCache.Set("0x123", 10000.0, 50000.0, nil, nil)
 	positionBalanceCache.Set("0x456", 20000.0, 80000.0, nil, nil)
 
-	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer processor.Stop()
 
 	// 模拟第一个 fill
@@ -134,7 +134,7 @@ func TestOrderProcessor_DeduplicateTid(t *testing.T) {
 	positionBalanceCache.Set("0x123", 10000.0, 50000.0, nil, nil)
 	positionBalanceCache.Set("0x456", 20000.0, 80000.0, nil, nil)
 
-	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer processor.Stop()
 
 	fill := hyperliquid.WsOrderFill{
@@ -171,7 +171,7 @@ func TestOrderProcessor_TimeoutFlush(t *testing.T) {
 	positionBalanceCache := cache.NewPositionBalanceCache()
 	positionBalanceCache.Set("0x123", 10000.0, 50000.0, nil, nil)
 
-	orderProc := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	orderProc := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer orderProc.Stop()
 
 	// 设置短超时用于测试
@@ -214,10 +214,11 @@ func TestOrderProcessor_MultipleDirections(t *testing.T) {
 	deduper := cache.NewDedupCache(30 * time.Minute)
 	symbolCache := cache.NewSymbolCache()
 	positionBalanceCache := cache.NewPositionBalanceCache()
-	positionBalanceCache.Set("0x123", 10000.0, 50000.0, nil, nil)
-	positionBalanceCache.Set("0x456", 20000.0, 80000.0, nil, nil)
+	// 平仓信号要读合约持仓；线上 Set 传的是切片指针，夹具同样不能传 nil
+	positionBalanceCache.Set("0x123", 10000.0, 50000.0, &models.SpotBalancesData{}, &models.FuturesPositionsData{})
+	positionBalanceCache.Set("0x456", 20000.0, 80000.0, &models.SpotBalancesData{}, &models.FuturesPositionsData{})
 
-	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer processor.Stop()
 
 	// 开仓订单
@@ -280,7 +281,7 @@ func TestOrderProcessor_SpotVsFutures(t *testing.T) {
 	positionBalanceCache.Set("0x123", 10000.0, 50000.0, nil, nil)
 	positionBalanceCache.Set("0x456", 20000.0, 80000.0, nil, nil)
 
-	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer processor.Stop()
 
 	// 现货订单
@@ -348,7 +349,7 @@ func TestOrderProcessor_PositionRate(t *testing.T) {
 	positionBalanceCache.Set("0x123", 10000.0, 50000.0, nil, nil)
 	positionBalanceCache.Set("0x456", 20000.0, 80000.0, nil, nil)
 
-	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer processor.Stop()
 
 	fill := hyperliquid.WsOrderFill{
@@ -376,7 +377,7 @@ func TestOrderProcessor_PositionRate(t *testing.T) {
 	require.NotNil(t, signal)
 
 	// 仓位比例 = (100 * 50) / 50000(AccountValue) * 100 = 10%
-	assert.Equal(t, "10.00%", signal.PositionRate)
+	assert.InDelta(t, 10.0, signal.PositionRate, 0.001)
 }
 
 // TestOrderProcessor_SignalSentFlag 测试 SignalSent 标志
@@ -388,7 +389,7 @@ func TestOrderProcessor_SignalSentFlag(t *testing.T) {
 	positionBalanceCache.Set("0x123", 10000.0, 50000.0, nil, nil)
 	positionBalanceCache.Set("0x456", 20000.0, 80000.0, nil, nil)
 
-	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer processor.Stop()
 
 	fill := hyperliquid.WsOrderFill{
@@ -437,7 +438,7 @@ func TestOrderProcessor_PositionUpdateMessage(t *testing.T) {
 	symbolCache := cache.NewSymbolCache()
 	positionBalanceCache := cache.NewPositionBalanceCache()
 
-	orderProc := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	orderProc := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer orderProc.Stop()
 
 	// 创建 PositionUpdateMessage
@@ -460,7 +461,7 @@ func TestOrderProcessor_ConcurrentFills(t *testing.T) {
 	positionBalanceCache := cache.NewPositionBalanceCache()
 	positionBalanceCache.Set("0x123", 10000.0, 50000.0, nil, nil)
 
-	orderProc := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	orderProc := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer orderProc.Stop()
 
 	// 并发发送多个 fills
