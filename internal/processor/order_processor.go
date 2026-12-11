@@ -173,6 +173,11 @@ func (p *OrderProcessor) handleOrderFill(msg OrderFillMessage) error {
 		return fmt.Errorf("invalid fill type")
 	}
 
+	if !canBuildSignal(msg.Direction) {
+		p.skipFillWithoutSignal(msg.Address, fill.Oid, msg.Direction)
+		return nil
+	}
+
 	key := p.orderKey(msg.Address, fill.Oid, msg.Direction)
 
 	// 1. 检查去重缓存（已发送信号）
@@ -327,7 +332,7 @@ func (p *OrderProcessor) UpdateStatus(address string, oid int64, status string, 
 
 	if direction == "" {
 		// 查找所有方向的订单（通过遍历）
-		for _, dir := range []string{"Open Long", "Open Short", "Close Long", "Close Short", "Buy", "Sell"} {
+		for dir := range signalDirections {
 			key := p.orderKey(address, oid, dir)
 			if _, exist := p.pendingOrders.Get(key); !exist {
 				continue
@@ -419,6 +424,12 @@ func (p *OrderProcessor) flushProcessor() {
 	}
 }
 
+// removePending 把订单移出待处理表并更新指标
+func (p *OrderProcessor) removePending(key string) {
+	p.pendingOrders.Delete(key)
+	monitor.SetOrderAggregationActive(int(p.pendingOrders.Len()))
+}
+
 // flushOrder 发送订单信号
 func (p *OrderProcessor) flushOrder(key string, trigger, status string) {
 	pending, exists := p.pendingOrders.Get(key)
@@ -433,6 +444,11 @@ func (p *OrderProcessor) flushOrder(key string, trigger, status string) {
 	// 构建信号
 	signal := p.buildSignal(pending.Aggregation)
 	if signal == nil {
+		// 出不了信号的订单到此为止；留着会被超时扫描每 30 秒重投
+		p.removePending(key)
+		if p.deduper != nil {
+			p.deduper.Mark(pending.Aggregation.Address, pending.Aggregation.Oid, pending.Aggregation.Direction)
+		}
 		return
 	}
 
@@ -456,8 +472,7 @@ func (p *OrderProcessor) flushOrder(key string, trigger, status string) {
 	p.persistOrder(pending.Aggregation)
 
 	// 4. 从待处理列表移除
-	p.pendingOrders.Delete(key)
-	monitor.SetOrderAggregationActive(int(p.pendingOrders.Len()))
+	p.removePending(key)
 
 	// 5. 清理 seenTids（防止内存泄漏）
 	pending.seenTids.Clear()
@@ -493,6 +508,46 @@ func isNonTradeDirection(dir string) bool {
 	return ok
 }
 
+// signalSpec 是一个能出信号的方向映射成的信号字段
+type signalSpec struct {
+	direction string // open / close
+	side      string // LONG / SHORT
+	assetType string // futures / spot
+}
+
+// signalDirections 是能构建跟单信号的全部方向。
+// 入口放行（canBuildSignal）、buildSignal、UpdateStatus 都只认这张表，新增方向只改这里。
+var signalDirections = map[string]signalSpec{
+	"Open Long":   {direction: "open", side: "LONG", assetType: "futures"},
+	"Open Short":  {direction: "open", side: "SHORT", assetType: "futures"},
+	"Close Long":  {direction: "close", side: "LONG", assetType: "futures"},
+	"Close Short": {direction: "close", side: "SHORT", assetType: "futures"},
+	"Buy":         {direction: "open", side: "LONG", assetType: "spot"},
+	"Sell":        {direction: "close", side: "LONG", assetType: "spot"},
+}
+
+// canBuildSignal 判断成交方向能否构建跟单信号
+func canBuildSignal(dir string) bool {
+	_, ok := signalDirections[dir]
+	return ok
+}
+
+// skipFillWithoutSignal 出不了信号的成交不聚合、不落库：
+// 已知的非交易方向只记 debug，其余未知方向每个订单告警一次
+func (p *OrderProcessor) skipFillWithoutSignal(address string, oid int64, dir string) {
+	if isNonTradeDirection(dir) {
+		logger.Debug().Int64("oid", oid).Str("dir", dir).Msg("non-trade order direction, skip fill")
+		return
+	}
+	if p.deduper != nil && p.deduper.IsSeen(address, oid, dir) {
+		return
+	}
+	logger.Warn().Str("address", address).Int64("oid", oid).Str("dir", dir).Msg("unknown order direction, skip fill")
+	if p.deduper != nil {
+		p.deduper.Mark(address, oid, dir)
+	}
+}
+
 // buildSignal 构建信号
 func (p *OrderProcessor) buildSignal(agg *models.OrderAggregation) *nats.HlAddressSignal {
 	if len(agg.Fills) == 0 {
@@ -502,21 +557,8 @@ func (p *OrderProcessor) buildSignal(agg *models.OrderAggregation) *nats.HlAddre
 	firstFill := agg.Fills[0]
 
 	// 方向映射
-	var direction, side, assetType string
-	switch agg.Direction {
-	case "Open Long":
-		direction, side, assetType = "open", "LONG", "futures"
-	case "Open Short":
-		direction, side, assetType = "open", "SHORT", "futures"
-	case "Close Long":
-		direction, side, assetType = "close", "LONG", "futures"
-	case "Close Short":
-		direction, side, assetType = "close", "SHORT", "futures"
-	case "Buy":
-		direction, side, assetType = "open", "LONG", "spot"
-	case "Sell":
-		direction, side, assetType = "close", "LONG", "spot"
-	default:
+	spec, known := signalDirections[agg.Direction]
+	if !known {
 		if isNonTradeDirection(agg.Direction) {
 			// 已知的非交易方向（如金库内部划转），本来就不产生信号；高频出现，只记 debug
 			logger.Debug().Str("dir", agg.Direction).Msg("non-trade order direction, skip signal")
@@ -525,6 +567,7 @@ func (p *OrderProcessor) buildSignal(agg *models.OrderAggregation) *nats.HlAddre
 		logger.Warn().Str("dir", agg.Direction).Msg("unknown order direction, skip signal")
 		return nil
 	}
+	direction, side, assetType := spec.direction, spec.side, spec.assetType
 
 	// 计算 PositionRate
 	positionRate := p.calculatePositionRate(agg.Address, assetType, agg.WeightedAvgPx, agg.TotalSize)

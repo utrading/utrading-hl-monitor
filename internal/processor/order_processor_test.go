@@ -1,15 +1,23 @@
 package processor
 
 import (
-	"github.com/utrading/utrading-hl-monitor/internal/models"
+	"bytes"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/rs/zerolog"
+	zlog "github.com/rs/zerolog/log"
 	"github.com/sonirico/go-hyperliquid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/utrading/utrading-hl-monitor/internal/cache"
+	"github.com/utrading/utrading-hl-monitor/internal/models"
+	"github.com/utrading/utrading-hl-monitor/internal/monitor"
 	"github.com/utrading/utrading-hl-monitor/internal/nats"
 )
 
@@ -58,7 +66,7 @@ func TestOrderProcessor_BasicAggregation(t *testing.T) {
 	positionBalanceCache.Set("0x123", 10000.0, 50000.0, nil, nil)
 	positionBalanceCache.Set("0x456", 20000.0, 80000.0, nil, nil)
 
-	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer processor.Stop()
 
 	// 模拟第一个 fill
@@ -134,7 +142,7 @@ func TestOrderProcessor_DeduplicateTid(t *testing.T) {
 	positionBalanceCache.Set("0x123", 10000.0, 50000.0, nil, nil)
 	positionBalanceCache.Set("0x456", 20000.0, 80000.0, nil, nil)
 
-	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer processor.Stop()
 
 	fill := hyperliquid.WsOrderFill{
@@ -171,7 +179,7 @@ func TestOrderProcessor_TimeoutFlush(t *testing.T) {
 	positionBalanceCache := cache.NewPositionBalanceCache()
 	positionBalanceCache.Set("0x123", 10000.0, 50000.0, nil, nil)
 
-	orderProc := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	orderProc := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer orderProc.Stop()
 
 	// 设置短超时用于测试
@@ -214,10 +222,11 @@ func TestOrderProcessor_MultipleDirections(t *testing.T) {
 	deduper := cache.NewDedupCache(30 * time.Minute)
 	symbolCache := cache.NewSymbolCache()
 	positionBalanceCache := cache.NewPositionBalanceCache()
-	positionBalanceCache.Set("0x123", 10000.0, 50000.0, nil, nil)
-	positionBalanceCache.Set("0x456", 20000.0, 80000.0, nil, nil)
+	// 平仓信号要读合约持仓；线上 Set 传的是切片指针，夹具同样不能传 nil
+	positionBalanceCache.Set("0x123", 10000.0, 50000.0, &models.SpotBalancesData{}, &models.FuturesPositionsData{})
+	positionBalanceCache.Set("0x456", 20000.0, 80000.0, &models.SpotBalancesData{}, &models.FuturesPositionsData{})
 
-	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer processor.Stop()
 
 	// 开仓订单
@@ -280,7 +289,7 @@ func TestOrderProcessor_SpotVsFutures(t *testing.T) {
 	positionBalanceCache.Set("0x123", 10000.0, 50000.0, nil, nil)
 	positionBalanceCache.Set("0x456", 20000.0, 80000.0, nil, nil)
 
-	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer processor.Stop()
 
 	// 现货订单
@@ -348,7 +357,7 @@ func TestOrderProcessor_PositionRate(t *testing.T) {
 	positionBalanceCache.Set("0x123", 10000.0, 50000.0, nil, nil)
 	positionBalanceCache.Set("0x456", 20000.0, 80000.0, nil, nil)
 
-	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer processor.Stop()
 
 	fill := hyperliquid.WsOrderFill{
@@ -376,7 +385,7 @@ func TestOrderProcessor_PositionRate(t *testing.T) {
 	require.NotNil(t, signal)
 
 	// 仓位比例 = (100 * 50) / 50000(AccountValue) * 100 = 10%
-	assert.Equal(t, "10.00%", signal.PositionRate)
+	assert.InDelta(t, 10.0, signal.PositionRate, 0.001)
 }
 
 // TestOrderProcessor_SignalSentFlag 测试 SignalSent 标志
@@ -388,7 +397,7 @@ func TestOrderProcessor_SignalSentFlag(t *testing.T) {
 	positionBalanceCache.Set("0x123", 10000.0, 50000.0, nil, nil)
 	positionBalanceCache.Set("0x456", 20000.0, 80000.0, nil, nil)
 
-	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	processor := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer processor.Stop()
 
 	fill := hyperliquid.WsOrderFill{
@@ -437,7 +446,7 @@ func TestOrderProcessor_PositionUpdateMessage(t *testing.T) {
 	symbolCache := cache.NewSymbolCache()
 	positionBalanceCache := cache.NewPositionBalanceCache()
 
-	orderProc := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	orderProc := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer orderProc.Stop()
 
 	// 创建 PositionUpdateMessage
@@ -460,7 +469,7 @@ func TestOrderProcessor_ConcurrentFills(t *testing.T) {
 	positionBalanceCache := cache.NewPositionBalanceCache()
 	positionBalanceCache.Set("0x123", 10000.0, 50000.0, nil, nil)
 
-	orderProc := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, nil)
+	orderProc := NewOrderProcessor(publisher, nil, deduper, symbolCache, positionBalanceCache, cache.NewPairCategoryCache())
 	defer orderProc.Stop()
 
 	// 并发发送多个 fills
@@ -516,4 +525,184 @@ func TestBuildSignal_NonTradeDirection(t *testing.T) {
 	assert.Nil(t, p.buildSignal(agg("Net Child Vaults")), "金库划转不应产生跟单信号")
 	assert.Nil(t, p.buildSignal(agg("Partial Borrow Liquidation")))
 	assert.NotNil(t, p.buildSignal(agg("Open Long")), "正常方向照常出信号（证明上面的 nil 不是别的原因）")
+}
+
+// syncBuffer 是并发安全的日志缓冲
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+// lines 返回同时包含 markers 的日志行数
+func (s *syncBuffer) lines(markers ...string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	for _, line := range strings.Split(s.b.String(), "\n") {
+		if !slices.ContainsFunc(markers, func(marker string) bool { return !strings.Contains(line, marker) }) {
+			count++
+		}
+	}
+	return count
+}
+
+// captureLogs 把全局日志接到缓冲上，测完还原
+func captureLogs(t *testing.T) *syncBuffer {
+	t.Helper()
+	buf := &syncBuffer{}
+	prev := zlog.Logger
+	zlog.Logger = zerolog.New(buf).With().Timestamp().Logger()
+	t.Cleanup(func() { zlog.Logger = prev })
+	return buf
+}
+
+// newTestOrderProcessor 给单测用的处理器：缓存齐全，batchWriter 可为 nil
+func newTestOrderProcessor(bw *BatchWriter) *OrderProcessor {
+	positionBalanceCache := cache.NewPositionBalanceCache()
+	positionBalanceCache.Set("0x789", 10000.0, 50000.0, &models.SpotBalancesData{}, &models.FuturesPositionsData{})
+	return NewOrderProcessor(newMockPublisher(), bw, cache.NewDedupCache(30*time.Minute),
+		cache.NewSymbolCache(), positionBalanceCache, cache.NewPairCategoryCache())
+}
+
+// orderAggregationGauge 读 /metrics 上的 hl_monitor_order_aggregation_active，找不到返回 -1
+func orderAggregationGauge() float64 {
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		return -1
+	}
+	for _, family := range families {
+		if family.GetName() == "hl_monitor_order_aggregation_active" {
+			return family.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	return -1
+}
+
+// newFillMsg 构造一条 BTC 成交消息，成交里的方向与聚合方向相同
+func newFillMsg(address string, oid, tid int64, dir string) OrderFillMessage {
+	return fillMsg(address, oid, tid, dir, dir)
+}
+
+// fillMsg 构造一条 BTC 成交消息，聚合方向与成交里的方向可以不同
+func fillMsg(address string, oid, tid int64, dir, fillDir string) OrderFillMessage {
+	return OrderFillMessage{
+		Address: address,
+		Fill: hyperliquid.WsOrderFill{Oid: oid, Tid: tid, Sz: "1.0", Px: "100.0", Dir: fillDir, Coin: "BTC",
+			Time: time.Now().UnixMilli()},
+		Direction: dir,
+	}
+}
+
+// TestOrderProcessor_FillWithoutSignalIsSkipped 出不了信号的成交不聚合、不落库
+func TestOrderProcessor_FillWithoutSignalIsSkipped(t *testing.T) {
+	for _, tt := range []struct {
+		name                    string
+		dir, fillDir            string
+		wantPending, wantQueued int
+	}{
+		{"已知非交易方向", "Net Child Vaults", "Net Child Vaults", 0, 0},
+		{"未知方向", "Partial Borrow Liquidation", "Partial Borrow Liquidation", 0, 0},
+		{"空方向", "", "", 0, 0},
+		{"对照：开多", "Open Long", "Open Long", 1, 1},
+		// 入口按聚合方向判断；反手订单拆出来的成交，聚合方向是开平仓、原始方向是 Long > Short
+		{"对照：反手订单拆出的平仓", "Close Long", "Long > Short", 1, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bw := NewBatchWriter(nil) // 不启动，只看队列里有没有东西
+			p := newTestOrderProcessor(bw)
+			defer p.Stop()
+
+			require.NoError(t, p.HandleMessage(fillMsg("0x789", 3001, 1, tt.dir, tt.fillDir)))
+
+			assert.Equal(t, tt.wantPending, p.ActiveCount())
+			assert.Len(t, bw.queue, tt.wantQueued)
+		})
+	}
+}
+
+// TestOrderProcessor_UnknownDirectionWarnsOncePerOrder 未知方向每个订单只告警一次
+func TestOrderProcessor_UnknownDirectionWarnsOncePerOrder(t *testing.T) {
+	logs := captureLogs(t)
+	p := newTestOrderProcessor(nil)
+	defer p.Stop()
+	const dir = "TestUnknownDirection"
+
+	require.NoError(t, p.HandleMessage(newFillMsg("0x789", 4001, 1, dir)))
+	require.NoError(t, p.HandleMessage(newFillMsg("0x789", 4001, 2, dir)))
+	assert.Equal(t, 1, logs.lines("unknown order direction", dir))
+
+	require.NoError(t, p.HandleMessage(newFillMsg("0x789", 4002, 1, dir)))
+	assert.Equal(t, 2, logs.lines("unknown order direction", dir), "另一个订单要能再告警")
+}
+
+// TestScanTimeoutOrders_EvictsOrderWithoutSignal 超时扫描对出不了信号的订单只处理一次：告警并移出，之后不再重投
+func TestScanTimeoutOrders_EvictsOrderWithoutSignal(t *testing.T) {
+	logs := captureLogs(t)
+	p := newTestOrderProcessor(nil)
+	defer p.Stop()
+	const (
+		dir = "TestStuckDirection"
+		oid = int64(5001)
+	)
+	key := p.orderKey("0x789", oid, dir)
+	p.pendingOrders.Set(key, &PendingOrder{Aggregation: aggFor("0x789", oid, dir), FirstFillTime: time.Now().Add(-time.Hour)})
+	monitor.SetOrderAggregationActive(1)
+
+	p.scanTimeoutOrders()
+	require.Eventually(t, func() bool {
+		return logs.lines("unknown order direction", dir) == 1 && p.ActiveCount() == 0 && orderAggregationGauge() == 0
+	}, time.Second, 5*time.Millisecond)
+
+	p.scanTimeoutOrders()
+	require.NoError(t, p.HandleMessage(newFillMsg("0x789", oid, 2, dir)))
+	assert.Never(t, func() bool { return logs.lines("unknown order direction", dir) >= 2 }, 200*time.Millisecond, 10*time.Millisecond,
+		"已移出的订单不应再告警")
+	assert.Equal(t, 0, p.ActiveCount())
+}
+
+// aggFor 构造一条已聚合的成交
+func aggFor(address string, oid int64, dir string) *models.OrderAggregation {
+	return &models.OrderAggregation{Oid: oid, Address: address, Direction: dir, Symbol: "BTC",
+		Fills:     []hyperliquid.WsOrderFill{{Oid: oid, Tid: 1, Sz: "1.0", Px: "100.0", Dir: dir, Coin: "BTC", Time: time.Now().UnixMilli()}},
+		TotalSize: 1, WeightedAvgPx: 100}
+}
+
+// TestBuildSignal_DirectionMapping 六个方向各自映射成的信号字段
+func TestBuildSignal_DirectionMapping(t *testing.T) {
+	p := newTestOrderProcessor(nil)
+	defer p.Stop()
+
+	for dir, want := range map[string]struct{ direction, side, assetType string }{
+		"Open Long":   {"open", "LONG", "futures"},
+		"Open Short":  {"open", "SHORT", "futures"},
+		"Close Long":  {"close", "LONG", "futures"},
+		"Close Short": {"close", "SHORT", "futures"},
+		"Buy":         {"open", "LONG", "spot"},
+		"Sell":        {"close", "LONG", "spot"},
+	} {
+		signal := p.buildSignal(aggFor("0x789", 6001, dir))
+
+		require.NotNil(t, signal, dir)
+		assert.Equal(t, want.direction, signal.Direction, dir)
+		assert.Equal(t, want.side, signal.Side, dir)
+		assert.Equal(t, want.assetType, signal.AssetType, dir)
+	}
+}
+
+// TestSignalDirections 能出信号的方向与各自的信号字段；新增方向只改这张表
+func TestSignalDirections(t *testing.T) {
+	assert.Equal(t, map[string]signalSpec{
+		"Open Long":   {direction: "open", side: "LONG", assetType: "futures"},
+		"Open Short":  {direction: "open", side: "SHORT", assetType: "futures"},
+		"Close Long":  {direction: "close", side: "LONG", assetType: "futures"},
+		"Close Short": {direction: "close", side: "SHORT", assetType: "futures"},
+		"Buy":         {direction: "open", side: "LONG", assetType: "spot"},
+		"Sell":        {direction: "close", side: "LONG", assetType: "spot"},
+	}, signalDirections)
 }
