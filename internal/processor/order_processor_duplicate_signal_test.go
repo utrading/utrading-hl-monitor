@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"errors"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -181,32 +182,89 @@ func (b *blockingPublisher) PublishAddressSignal(*nats.HlAddressSignal) error {
 // 终态更新连着到两次、或终态更新撞上超时扫描，协程池里就有两个 flush 同时跑；
 // 从「查 SignalSent」到「写 SignalSent」之间没同步，会各发一条。
 func TestOrderProcessor_ConcurrentFlushesPublishOnce(t *testing.T) {
-	publisher := &blockingPublisher{entered: make(chan struct{}), release: make(chan struct{})}
-	p := newSignalTestProcessor(t, publisher, nil)
-	p.deduper = nil // 不靠去重缓存，只靠订单自己的锁
+	for _, tt := range []struct{ name, first, second string }{
+		{"状态撞状态", "status", "status"},
+		{"状态撞超时", "status", "timeout"},
+		{"超时撞状态", "timeout", "status"},
+		{"超时撞超时", "timeout", "timeout"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			publisher := &blockingPublisher{entered: make(chan struct{}), release: make(chan struct{})}
+			p := newSignalTestProcessor(t, publisher, nil)
+			p.deduper = nil // 不靠去重缓存，只靠订单自己的锁
 
-	const oid = int64(7003)
+			const oid = int64(7003)
+			const dir = "Open Long"
+			key := p.orderKey("0x789", oid, dir)
+			require.NoError(t, p.HandleMessage(fillMsg("0x789", oid, 1, dir, dir)))
+
+			done := make(chan struct{}, 2)
+			go func() { p.flushOrder(key, tt.first, "filled"); done <- struct{}{} }()
+			<-publisher.entered
+			go func() { p.flushOrder(key, tt.second, "filled"); done <- struct{}{} }()
+			// 第二次 flush 要么已经卡在订单锁上，要么还没开始；两种情况放行后都只该有一条信号
+			time.Sleep(50 * time.Millisecond)
+			close(publisher.release)
+			for range 2 {
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+					t.Fatal("flush 没有结束")
+				}
+			}
+
+			assert.Equal(t, int32(1), publisher.published.Load(), "同一笔订单发了第二条信号")
+			assert.Equal(t, 0, p.ActiveCount())
+			assert.Equal(t, 0.0, orderAggregationGauge())
+		})
+	}
+}
+
+// flakyPublisher 前 failTimes 次发布失败，之后成功
+type flakyPublisher struct {
+	mu        sync.Mutex
+	failTimes int
+	attempts  int
+	published int
+}
+
+func (f *flakyPublisher) PublishAddressSignal(*nats.HlAddressSignal) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.attempts++
+	if f.attempts <= f.failTimes {
+		return errors.New("nats down")
+	}
+	f.published++
+	return nil
+}
+
+// TestOrderProcessor_PublishFailureKeepsOrderForRetry 发布失败后订单留在待处理表等重投，重投要把信号发出去。
+// 「发布成功才进去重」现在还决定重投能不能发：提前进了去重，重投会被 flush 时的复查当成多余的撤掉。
+func TestOrderProcessor_PublishFailureKeepsOrderForRetry(t *testing.T) {
+	publisher := &flakyPublisher{failTimes: 1}
+	p := newSignalTestProcessor(t, publisher, nil)
+
+	const oid = int64(7004)
 	const dir = "Open Long"
 	key := p.orderKey("0x789", oid, dir)
 	require.NoError(t, p.HandleMessage(fillMsg("0x789", oid, 1, dir, dir)))
 
-	done := make(chan struct{}, 2)
-	flush := func() { p.flushOrder(key, "status", "filled"); done <- struct{}{} }
-	go flush()
-	<-publisher.entered
-	go flush()
-	// 第二次 flush 要么已经卡在订单锁上，要么还没开始；两种情况放行后都只该有一条信号
-	time.Sleep(50 * time.Millisecond)
-	close(publisher.release)
-	for range 2 {
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			t.Fatal("flush 没有结束")
-		}
+	p.flushOrder(key, "status", "filled")
+	assert.Equal(t, 0, publisher.published, "发布失败不该算发出去")
+	assert.Equal(t, 1, p.ActiveCount(), "发布失败后订单要留在待处理表等重投")
+	assert.False(t, p.deduper.IsSeen("0x789", oid, dir), "没发出去不该进去重，否则重投会被复查撤掉")
+
+	// 放协程里等：发布失败的分支要是没放锁，重投会卡死，这里表现为超时而不是挂住
+	retried := make(chan struct{})
+	go func() { p.flushOrder(key, "timeout", "filled"); close(retried) }()
+	select {
+	case <-retried:
+	case <-time.After(3 * time.Second):
+		t.Fatal("重投卡住了")
 	}
 
-	assert.Equal(t, int32(1), publisher.published.Load(), "同一笔订单发了第二条信号")
+	assert.Equal(t, 1, publisher.published, "重投要能把信号发出去")
 	assert.Equal(t, 0, p.ActiveCount())
 	assert.Equal(t, 0.0, orderAggregationGauge())
 }

@@ -453,7 +453,7 @@ func (p *OrderProcessor) flushOrder(key string, trigger, status string) {
 		return
 	}
 
-	// 信号发出之后才建出来的订单是多余的（两笔迟到成交并发处理时才会留下），留着会被再发一次
+	// 信号发出之后才建出来的订单是多余的：迟到成交刚建单、还没复查去重时，状态更新让它触发了 flush。再发就是第二条
 	if p.deduper != nil && p.deduper.IsSeen(pending.Aggregation.Address, pending.Aggregation.Oid, pending.Aggregation.Direction) {
 		p.removePending(key)
 		return
