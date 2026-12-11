@@ -235,6 +235,12 @@ func (p *OrderProcessor) handleOrderFill(msg OrderFillMessage) error {
 		PositionBalanceCache: p.positionBalanceCache,
 	})
 
+	// 查完去重之后这笔订单可能刚好被发了信号：刚建的就是多余的，留着会被再发一次
+	if !loaded && p.deduper != nil && p.deduper.IsSeen(msg.Address, fill.Oid, msg.Direction) {
+		p.removePending(key)
+		return nil
+	}
+
 	if !loaded {
 		// 新订单，更新监控指标
 		monitor.SetOrderAggregationActive(int(p.pendingOrders.Len()))
