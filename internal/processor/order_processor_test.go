@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,7 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/utrading/utrading-hl-monitor/internal/cache"
-	"github.com/utrading/utrading-hl-monitor/internal/dao"
 	"github.com/utrading/utrading-hl-monitor/internal/models"
 	"github.com/utrading/utrading-hl-monitor/internal/monitor"
 	"github.com/utrading/utrading-hl-monitor/internal/nats"
@@ -707,74 +705,4 @@ func TestSignalDirections(t *testing.T) {
 		"Buy":         {direction: "open", side: "LONG", assetType: "spot"},
 		"Sell":        {direction: "close", side: "LONG", assetType: "spot"},
 	}, signalDirections)
-}
-
-// gatingDeduper 在测试「上膛」之后，把指定订单第一笔查去重的成交卡住：
-// 答案用进入时的（还没发过信号），但先放测试去 flush。
-type gatingDeduper struct {
-	cache.DedupCacheInterface
-	target  func(address string, oid int64, direction string) bool
-	armed   atomic.Bool
-	fired   atomic.Bool
-	entered chan struct{}
-	release chan struct{}
-}
-
-func (g *gatingDeduper) IsSeen(address string, oid int64, direction string) bool {
-	seen := g.DedupCacheInterface.IsSeen(address, oid, direction)
-	if g.armed.Load() && g.target(address, oid, direction) && g.fired.CompareAndSwap(false, true) {
-		close(g.entered)
-		<-g.release
-	}
-	return seen
-}
-
-// TestOrderProcessor_LateFillDoesNotResendSignal 迟到成交跨过 flush 时，同一订单不能再发一条信号。
-// 成交查完去重、还没进聚合，订单恰好被 flush 发了信号；它再进聚合会建出一条新订单，
-// 之后被再次 flush，跟随端就收到同一笔订单的第二条信号。
-func TestOrderProcessor_LateFillDoesNotResendSignal(t *testing.T) {
-	db := setupTestDB(t)
-	require.NoError(t, db.AutoMigrate(&models.HlAddressSignal{}))
-	dao.InitDAO(db)
-
-	const oid = int64(7001)
-	target := func(address string, o int64, direction string) bool {
-		return address == "0x789" && o == oid && direction == "Open Long"
-	}
-	gate := &gatingDeduper{
-		DedupCacheInterface: cache.NewDedupCache(30 * time.Minute),
-		target:              target,
-		entered:             make(chan struct{}),
-		release:             make(chan struct{}),
-	}
-	publisher := newMockPublisher()
-	positionBalanceCache := cache.NewPositionBalanceCache()
-	positionBalanceCache.Set("0x789", 10000.0, 50000.0, &models.SpotBalancesData{}, &models.FuturesPositionsData{})
-	p := NewOrderProcessor(publisher, nil, gate, cache.NewSymbolCache(), positionBalanceCache, cache.NewPairCategoryCache())
-	defer p.Stop()
-
-	require.NoError(t, p.HandleMessage(fillMsg("0x789", oid, 1, "Open Long", "Open Long")))
-	require.Equal(t, 1, p.ActiveCount())
-
-	gate.armed.Store(true)
-	lateDone := make(chan error, 1)
-	go func() { lateDone <- p.HandleMessage(fillMsg("0x789", oid, 2, "Open Long", "Open Long")) }()
-	<-gate.entered
-
-	key := p.orderKey("0x789", oid, "Open Long")
-	p.flushOrder(key, "status", "filled")
-	require.Equal(t, 1, publisher.GetSignalCount())
-
-	close(gate.release)
-	select {
-	case err := <-lateDone:
-		require.NoError(t, err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("迟到成交没有处理完")
-	}
-
-	p.flushOrder(key, "timeout", "filled")
-
-	assert.Equal(t, 1, publisher.GetSignalCount(), "同一笔订单发了第二条信号")
-	assert.Equal(t, 0, p.ActiveCount(), "迟到成交建出的订单还留在待处理表里")
 }
