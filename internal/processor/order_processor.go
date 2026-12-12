@@ -72,6 +72,7 @@ func (c *PendingOrderCache) Clear() {
 // PendingOrder 待处理订单
 type PendingOrder struct {
 	seenTids             concurrent.Map[int64, struct{}] // tid 去重
+	flushMu              sync.Mutex                      // 同一订单的 flush 串行执行
 	Aggregation          *models.OrderAggregation
 	FirstFillTime        time.Time
 	SymbolCache          *cache.SymbolCache
@@ -234,6 +235,12 @@ func (p *OrderProcessor) handleOrderFill(msg OrderFillMessage) error {
 		SymbolCache:          p.symbolCache,
 		PositionBalanceCache: p.positionBalanceCache,
 	})
+
+	// 查完去重之后这笔订单可能刚好被发了信号：刚建的就是多余的，留着会被再发一次
+	if !loaded && p.deduper != nil && p.deduper.IsSeen(msg.Address, fill.Oid, msg.Direction) {
+		p.removePending(key)
+		return nil
+	}
 
 	if !loaded {
 		// 新订单，更新监控指标
@@ -437,7 +444,18 @@ func (p *OrderProcessor) flushOrder(key string, trigger, status string) {
 		return
 	}
 
+	// 同一订单的 flush 由协程池并发执行（终态更新重复到达、终态更新撞上超时扫描），
+	// 不串行的话两边都读到「没发过」，各发一条
+	pending.flushMu.Lock()
+	defer pending.flushMu.Unlock()
+
 	if pending.Aggregation.SignalSent {
+		return
+	}
+
+	// 信号发出之后才建出来的订单是多余的：迟到成交刚建单、还没复查去重时，状态更新让它触发了 flush。再发就是第二条
+	if p.deduper != nil && p.deduper.IsSeen(pending.Aggregation.Address, pending.Aggregation.Oid, pending.Aggregation.Direction) {
+		p.removePending(key)
 		return
 	}
 
